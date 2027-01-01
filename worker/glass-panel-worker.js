@@ -223,8 +223,8 @@ async function issueSession(env, admin) {
 //
 //  现在 /sub?custom=1 由面板自己处理这条链路：
 //    ① 抓取上游订阅（自动把 isp / protocol 转发给上游）；
-//    ② 读取「自定义优选」里保存的 IP 列表（支持直接粘贴 `IP:端口#备注`，
-//       也支持填一个返回纯文本列表的 https 地址）；
+//    ② 读取「自定义优选」里保存的 IP 列表（支持直接粘贴 `IP:端口#备注`、
+//       返回纯文本列表的 https 地址，以及 sub:// 订阅器）；
 //    ③ 用这些 IP 替换节点地址，重新打包成 base64 订阅返回。
 //
 //  鉴权：/sub?t=<subToken>。subToken 由服务端随机生成、随 config 持久化，
@@ -455,10 +455,11 @@ function normIpList(text) {
 // 保存前校验摘要：不抓 API，只统计用户填写内容
 function analyzeProxyContent(content) {
   const lines = String(content == null ? '' : content).split(/\r?\n/).map((x) => x.trim()).filter((x) => x && x[0] !== '#' && !x.startsWith('//'));
-  let apiCount = 0, inlineCount = 0, invalidCount = 0;
+  let apiCount = 0, subCount = 0, inlineCount = 0, invalidCount = 0;
   const seen = new Set();
   let duplicateCount = 0;
   for (const line of lines) {
+    if (isSubLine(line)) { subCount++; continue; }
     if (isApiLine(line)) { apiCount++; continue; }
     const parsed = normIpList(line);
     if (!parsed.length) { invalidCount++; continue; }
@@ -468,7 +469,7 @@ function analyzeProxyContent(content) {
       else { seen.add(k); inlineCount++; }
     }
   }
-  return { lineCount: lines.length, apiCount, inlineCount, invalidCount, duplicateCount, apiLimit: SUB_MAX_APIS, overApiLimit: Math.max(0, apiCount - SUB_MAX_APIS) };
+  return { lineCount: lines.length, apiCount, subCount, inlineCount, invalidCount, duplicateCount, apiLimit: SUB_MAX_APIS, overApiLimit: Math.max(0, apiCount + subCount - SUB_MAX_APIS) };
 }
 
 // 从优选行的「备注」里提取地区码：
@@ -500,6 +501,138 @@ function applyRegion(name, region) {
 
 function isApiLine(l) { return /^https?:\/\/\S+$/i.test(l); }
 
+// ---- sub:// 订阅器支持（edgetunnel × Senflare Link 融合，沿用 sub-merge.fixed.js 逻辑并收敛到本站安全约束） ----
+const SUB_PROBE_UUID = '00000000-0000-4000-8000-000000000000';
+const SUB_PROBE_HOST = 'example.com';
+const SUB_EDGE_UA = 'v2rayN/edgetunnel (https://github.com/cmliu/edgetunnel)';
+const SUB_EDT_VERSION = 210;
+const SUB_UA_LIST = (uid) => [
+  SUB_EDGE_UA + ' Uid/0x' + (uid || '000000') + ' Version/' + SUB_EDT_VERSION,
+  SUB_EDGE_UA,
+  'SenflareLink-Panel',
+];
+const SUB_HTML_RE = /<!doctype|<html[\s>]|<head[\s>]|<body[\s>]/i;
+
+function isSubLine(l) { return /^sub:\/\/\S+$/i.test(l); }
+function isRemoteLine(l) { return isApiLine(l) || isSubLine(l); }
+function isHtmlResponse(t) { return SUB_HTML_RE.test(String(t || '')); }
+
+function subTryDecode(text) {
+  let b64 = String(text == null ? '' : text).replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+  if (!b64) return null;
+  while (b64.length % 4) b64 += '=';
+  try {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder('utf-8').decode(bytes);
+  } catch { return null; }
+}
+function subSafeDecodeURI(s) {
+  try { return decodeURIComponent(s); } catch { return String(s == null ? '' : s); }
+}
+
+// 归一化 sub:// 地址：兼容域名 / http(s) URL / Base64 包裹的地址，保留自定义路径与查询参数
+function parseSubAddress(raw) {
+  const s = String(raw == null ? '' : raw).trim();
+  if (!/^sub:\/\//i.test(s)) throw new Error('不是 sub:// 链接');
+  let body = s.slice(6).replace(/#.*$/, '').trim();
+  if (!body) throw new Error('sub:// 内容不能为空');
+  if (/^[A-Za-z0-9+/=_-]+$/.test(body)) {
+    const dec = (subTryDecode(body) || '').trim();
+    if (/^https?:\/\//i.test(dec) || /^[\w-]+(\.[\w-]+)+$/.test(dec)) body = dec;
+  }
+  const direct = /^https?:\/\//i.test(body);
+  const withProto = direct ? body : 'https://' + body.replace(/^\/+/, '');
+  let u;
+  try { u = new URL(withProto); } catch { throw new Error('sub:// 地址格式化异常'); }
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') throw new Error('只支持 http/https 地址');
+  if (isPrivateHost(u.hostname)) throw new Error('不允许访问内网地址');
+  const path = (u.pathname && u.pathname !== '/' ? u.pathname : '/sub') + u.search;
+  return { origin: u.origin, path, targetUrl: u.href, direct };
+}
+
+// 把 `IP:端口#备注` 行列表归一为本项目的优选对象，复用 normIpList 的 CSV / IPv6 / 校验逻辑
+function subIpsFromLines(lines, defaultPort) {
+  const items = normIpList(Array.isArray(lines) ? lines.join('\n') : lines);
+  return items.map((x) => ({
+    ip: x.ip,
+    port: x.port || defaultPort || 443,
+    name: x.name || '',
+    region: x.region || ipRegionOf(x.name),
+  }));
+}
+
+// 按 edgetunnel 协议探测对方 /sub 端点（多 UA 轮流，兼容 SenflareLink-Panel）
+async function probeSubGenerator(info, uid) {
+  const sep = info.path.indexOf('?') >= 0 ? '&' : '?';
+  const addr = info.origin + info.path + sep + 'host=' + SUB_PROBE_HOST + '&uuid=' + SUB_PROBE_UUID;
+  let lastErr = null;
+  for (const ua of SUB_UA_LIST(uid)) {
+    try {
+      const res = await fetch(addr, { headers: { 'User-Agent': ua }, signal: AbortSignal.timeout(SUB_FETCH_TIMEOUT) });
+      if (!res || !res.ok) { lastErr = new Error('HTTP ' + (res ? res.status : 0)); continue; }
+      const raw = await res.text();
+      const plain = subTryDecode(raw) ?? raw;
+      if (!plain.trim() || isHtmlResponse(plain)) { lastErr = new Error('返回内容不是订阅数据'); continue; }
+      const rows = plain.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+      const best = [], others = [];
+      for (const row of rows) {
+        if (row.indexOf(SUB_PROBE_UUID) >= 0 && row.indexOf(SUB_PROBE_HOST) >= 0) {
+          const m = row.match(/:\/\/[^@]+@([^?]+)/);
+          if (!m) continue;
+          const addrPort = m[1].replace(/#.*$/, '');
+          let remark = '';
+          const rm = row.match(/#(.+)$/);
+          if (rm) remark = '#' + subSafeDecodeURI(rm[1]);
+          best.push(addrPort + remark);
+        } else if (/^[a-z][a-z0-9+.-]*:\/\//i.test(row)) {
+          others.push(row);
+        }
+      }
+      if (best.length || others.length) return { ips: best, others };
+      lastErr = new Error('返回内容为空');
+    } catch (e) { lastErr = e; }
+  }
+  throw lastErr || new Error('探测失败');
+}
+
+// 直链回退：解析纯文本 IP 列表 / Base64 / CSV；节点链接本面板不用（节点模板来自用户订阅）
+function extractFromSubText(text, defaultPort) {
+  let plain = String(text == null ? '' : text);
+  const clean = plain.replace(/\s+/g, '');
+  if (clean && /^[A-Za-z0-9+/=_-]+$/.test(clean)) {
+    const dec = subTryDecode(clean);
+    if (dec && dec !== clean && !dec.includes('\ufffd')) plain = dec;
+  }
+  if (!plain.trim() || isHtmlResponse(plain)) return [];
+  if (plain.split('#')[0].includes('://')) return [];
+  return subIpsFromLines(plain, defaultPort);
+}
+
+// 一条 sub:// 来源的完整解析：备注剥离 → 地址归一化 → 探测优选 → 必要时直链回退
+async function resolveSubSource(line) {
+  const hash = line.indexOf('#');
+  const body = hash > -1 ? line.slice(0, hash) : line;
+  const remark = hash > -1 ? subSafeDecodeURI(line.slice(hash + 1)) : '';
+  const info = parseSubAddress(body);
+  let items = [];
+  try {
+    const probe = await probeSubGenerator(info);
+    items = subIpsFromLines(probe.ips, 443);
+  } catch {}
+  if (!items.length && info.direct) {
+    const r = await fetchText(info.targetUrl, SUB_MAX_SOURCE, SUB_FETCH_TIMEOUT);
+    if (r.ok) items = extractFromSubText(r.text, 443);
+  }
+  if (remark) {
+    items = items.map((x) => x.name
+      ? { ...x, name: x.name + ' [' + remark + ']' }
+      : { ...x, name: remark, region: ipRegionOf(remark) });
+  }
+  return items;
+}
+
 // 自定义优选内容：**逐行**解析，每行可以是
 //   ① 一条 API 地址（支持多条，多个 API 用回车分开）
 //   ② 一行 IP / IP:端口 / IP:端口#备注（可与 API 混填，写在同一段里）
@@ -516,11 +649,13 @@ async function resolveCustomSource(content) {
     .filter((s) => s && s[0] !== '#' && s.indexOf('//') !== 0);
   if (!lines.length) return { ips: [], src: 'empty' };
 
-  const apis = lines.filter(isApiLine);
-  const use = apis.slice(0, SUB_MAX_APIS);
+  const remote = lines.filter(isRemoteLine);
+  const use = remote.slice(0, SUB_MAX_APIS);
   const got = new Map();
   if (use.length) {
-    const rs = await Promise.all(use.map((u) => fetchText(u.split('#')[0], SUB_MAX_SOURCE, 3500)));
+    const rs = await Promise.all(use.map((u) => isSubLine(u)
+      ? resolveSubSource(u).then((items) => ({ ok: true, sub: true, items })).catch(() => ({ ok: false, sub: true }))
+      : fetchText(u.split('#')[0], SUB_MAX_SOURCE, 3500).then((r) => Object.assign({}, r, { sub: false }))));
     rs.forEach((r, i) => got.set(use[i], r));
   }
 
@@ -538,6 +673,12 @@ async function resolveCustomSource(content) {
   let okApi = 0, failApi = 0, inlineIp = 0;
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
+    if (isSubLine(l)) {
+      const r = got.get(l);
+      if (!r) continue; // 超出 SUB_MAX_APIS 上限的那几条直接跳过
+      if (r.ok) { okApi++; push(r.items || []); } else failApi++;
+      continue;
+    }
     if (isApiLine(l)) {
       const r = got.get(l);
       if (!r) continue; // 超出 SUB_MAX_APIS 上限的那几条直接跳过
@@ -1015,8 +1156,8 @@ const routes = {
       const content = typeof body.proxyContent === 'string' ? body.proxyContent : '';
       if (content.length > 100000) return json({ success: false, msg: '自定义优选内容过长' }, 400);
       summary = analyzeProxyContent(content);
-      if (mode === 'custom' && !summary.apiCount && !summary.inlineCount) {
-        return json({ success: false, msg: '没有识别到有效的 IP 或优选 API，请检查填写格式', summary }, 400);
+      if (mode === 'custom' && !summary.apiCount && !summary.subCount && !summary.inlineCount) {
+        return json({ success: false, msg: '没有识别到有效的 IP、优选 API 或 sub:// 订阅器，请检查填写格式', summary }, 400);
       }
       admin.proxy_mode = mode;
       admin.proxy_content = content;
